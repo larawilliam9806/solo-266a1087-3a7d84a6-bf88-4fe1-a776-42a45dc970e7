@@ -16,6 +16,8 @@ services:
     ports:
       - "8000:8000"
     restart: unless-stopped
+    # 长轮询 /wait 可能挂起较久，给容器正常停止留出排空时间
+    stop_grace_period: 15s
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2).status==200 else 1)"]
       interval: 10s

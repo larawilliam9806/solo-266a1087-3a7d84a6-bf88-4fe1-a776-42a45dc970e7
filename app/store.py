@@ -14,6 +14,10 @@
 * 候补池凑齐 world_size 才开一轮，按 instance_id 字典序分配 rank，
   轮次号（round_id）单调递增，成员名单在该轮内固定。
 * 等组请求长轮询挂起；组存活期间新到的进程只在候补池等待。
+* 等组等待结束（成组 / 超时 / 断连取消）时只清理本次请求自己的登记：
+  截止前已确定的结果照常返回；到期无结果返回 ``WaitTimeout``（408），
+  随后成组时同一有效租约可重新等组领取；客户端断连则立即释放名额。
+  同一租约同时只允许一个挂起等待，重复请求返回 ``InvalidState``（409）。
 * 任一组员租约到期，当前轮立即失效：存活组员转为 pending_exit，
   其挂起的等组请求收到 reset 通知；候补请求保留并参与下一轮。
 * 旧轮的迟到分组请求（引用的 last_round_id 已不是当前轮）一律拒绝，
@@ -68,6 +72,13 @@ class WaitTimeout(RendezvousError):
     code = "wait_timeout"
 
 
+class WaitAborted(RendezvousError):
+    """等待期间收到客户端断连通知：登记已释放，不占用该租约的等组名额。"""
+
+    status_code = 499
+    code = "client_disconnected"
+
+
 # --------------------------------------------------------------------------- #
 # 内部数据结构
 # --------------------------------------------------------------------------- #
@@ -109,12 +120,18 @@ class Round:
 
 @dataclass
 class _Waiter:
-    """一个挂起的等组请求。"""
+    """一个挂起的等组请求。
+
+    每次请求各有一个独立对象；清理时按对象身份判断，只摘除本次登记，
+    不会误删同一租约后来重新受理的等待。
+    """
 
     lease_id: str
     last_round_id: Optional[int]
     loop: asyncio.AbstractEventLoop
     future: asyncio.Future = field(init=False)
+    #: 结果/异常确定时的 loop 时间，用于判定是否在截止前已出结果
+    resolved_at: Optional[float] = None
 
     def __post_init__(self) -> None:
         self.future = self.loop.create_future()
@@ -220,11 +237,22 @@ class RendezvousStore:
 
     def _resolve_waiter(self, waiter: _Waiter, result: dict) -> None:
         if not waiter.future.done():
+            # 用挂起请求所在 loop 的时钟记录结果确定时刻，与等待截止时间同源
+            waiter.resolved_at = waiter.loop.time()
             waiter.future.set_result(result)
 
     def _fail_waiter(self, waiter: _Waiter, exc: Exception) -> None:
         if not waiter.future.done():
+            waiter.resolved_at = waiter.loop.time()
             waiter.future.set_exception(exc)
+
+    def _drop_waiter_locked(self, waiter: _Waiter) -> bool:
+        """只摘除传入的这次登记；若该租约已被新的等待占用则原样保留。"""
+        current = self._waiters.get(waiter.lease_id)
+        if current is waiter:
+            del self._waiters[waiter.lease_id]
+            return True
+        return False
 
     def _purge_instance_locked(self, inst: Instance) -> None:
         self._instances.pop(inst.instance_id, None)
@@ -390,8 +418,15 @@ class RendezvousStore:
         挂起的情形：组存活时的新到进程（候补）、人数不足时。
         拒绝的情形：引用了已失效旧轮的迟到请求、pending_exit 未退出、
         已有一个挂起请求。
+
+        超时语义：截止时刻之前已经确定的结果照常返回（即使本次调用稍后才
+        观察到）；截止时仍无结果则返回 408。若结果在其后才确定，本次等待
+        结束、登记被清理，进程可用同一有效租约重新等组领取。
+        无论以何种方式结束（成组/超时/断连取消），都只清理本次登记的
+        等待对象，不影响后来受理的等待。
         """
         loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
         async with self._lock:
             inst = await self._resolve_lease(lease_id)
 
@@ -401,6 +436,14 @@ class RendezvousStore:
                 raise InvalidState("该租约已有一个挂起的等组请求")
             if last_round_id is not None and last_round_id >= self.next_round_id:
                 raise StaleRound(f"未知的轮次号 {last_round_id}")
+            # 已是当前轮组员：直接回当前组信息。放在旧轮 fencing 之前判断，
+            # 这样“截止后才成组”的进程用同一租约重试（即使仍带着旧轮次号）
+            # 也能直接领取已确定的组。
+            if (
+                self.active_round is not None
+                and inst.member_of == self.active_round.round_id
+            ):
+                return {"event": "joined", "group": self.active_round.payload()}
             if (
                 self.active_round is not None
                 and last_round_id is not None
@@ -412,13 +455,6 @@ class RendezvousStore:
                     f"{self.active_round.round_id}，请 leave 后重新申请"
                 )
 
-            # 已是当前轮组员：直接回当前组信息
-            if (
-                self.active_round is not None
-                and inst.member_of == self.active_round.round_id
-            ):
-                return {"event": "joined", "group": self.active_round.payload()}
-
             # 尝试即时成组
             formed = self._maybe_form_round_locked()
             if formed is not None and inst in formed.members:
@@ -428,22 +464,35 @@ class RendezvousStore:
                 lease_id=lease_id,
                 last_round_id=last_round_id,
                 loop=loop,
+                resolved_at=None,
             )
             self._waiters[lease_id] = waiter
             future = waiter.future
 
         try:
-            return await asyncio.wait_for(future, timeout=timeout)
-        except asyncio.TimeoutError:
+            # 不能用 wait_for：超时会取消 future，与成组竞态时结果被吞掉，
+            # 客户端收不到任何 HTTP 响应。asyncio.wait 只观察，不改写结果。
+            done, _ = await asyncio.wait({future}, timeout=timeout)
+            if future in done:
+                return future.result()
+            # 等待到期。成组与超时可能竞态：结果若在截止前已确定仍照常返回。
             async with self._lock:
-                # 成组与超时可能竞态：若已被 resolve 则直接取结果
-                if lease_id not in self._waiters and future.done():
-                    return future.result()
+                self._drop_waiter_locked(waiter)
+            if (
+                future.done()
+                and waiter.resolved_at is not None
+                and waiter.resolved_at <= deadline
+            ):
+                return future.result()
             raise WaitTimeout(f"等待 {timeout}s 后仍未组成新轮次")
         finally:
-            # 客户端断连（CancelledError）或超时后，确保挂起记录被清理
+            # 客户端断连（CancelledError）或超时后，只清理本次登记
             async with self._lock:
-                self._waiters.pop(lease_id, None)
+                self._drop_waiter_locked(waiter)
+            # 已有结果但连接已断时，取走异常避免 "never retrieved" 告警
+            if future.done() and not future.cancelled():
+                with contextlib.suppress(BaseException):
+                    future.exception()
 
     # ------------------------------------------------------------------ #
     # 观测

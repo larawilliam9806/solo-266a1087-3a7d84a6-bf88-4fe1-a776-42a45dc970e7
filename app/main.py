@@ -13,6 +13,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import logging
 from contextlib import asynccontextmanager
 
@@ -21,12 +23,17 @@ from fastapi.responses import JSONResponse
 
 from .config import Settings, load_settings
 from .models import CheckinRequest, LeaveRequest, RenewRequest, WaitRequest
-from .store import RendezvousError, RendezvousStore
+from .store import RendezvousError, RendezvousStore, WaitAborted
+
+logger = logging.getLogger("rendezvous.main")
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
 )
+
+#: 长轮询期间检查连接是否断开的间隔（秒）
+DISCONNECT_POLL_INTERVAL = 0.1
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -71,10 +78,33 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return await store.leave(body.lease_id)
 
     @app.post("/wait")
-    async def wait(body: WaitRequest):
+    async def wait(body: WaitRequest, request: Request):
         timeout = body.timeout if body.timeout is not None else settings.default_wait
         timeout = min(max(timeout, 0.1), settings.max_wait)
-        return await store.wait_for_group(body.lease_id, body.last_round_id, timeout)
+        wait_task = asyncio.create_task(
+            store.wait_for_group(body.lease_id, body.last_round_id, timeout)
+        )
+        try:
+            # 长轮询期间留意连接是否断开：收到断开通知立即取消本次等待，
+            # 释放该租约的等组登记，使同一有效租约可以重新发起等组。
+            while not wait_task.done():
+                await asyncio.wait({wait_task}, timeout=DISCONNECT_POLL_INTERVAL)
+                if wait_task.done():
+                    break
+                if await request.is_disconnected():
+                    logger.info(
+                        "等组请求连接已断开，释放本次等待: lease=%s", body.lease_id
+                    )
+                    wait_task.cancel()
+                    with contextlib.suppress(BaseException):
+                        await wait_task
+                    raise WaitAborted("客户端连接已断开，本次等组登记已释放")
+            return wait_task.result()
+        finally:
+            if not wait_task.done():
+                wait_task.cancel()
+            with contextlib.suppress(BaseException):
+                await wait_task
 
     @app.get("/status")
     async def status():

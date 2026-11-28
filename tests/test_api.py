@@ -149,3 +149,49 @@ def test_wait_timeout_returns_408(client):
     resp = client.post("/wait", json={"lease_id": a["lease_id"], "timeout": 0.2})
     assert resp.status_code == 408
     assert resp.json()["error"] == "wait_timeout"
+    # 超时只结束本次等待，租约仍有效：可以续租并重新等组
+    assert client.post("/renew", json={"lease_id": a["lease_id"]}).status_code == 200
+    resp = client.post("/wait", json={"lease_id": a["lease_id"], "timeout": 0.2})
+    assert resp.status_code == 408
+
+
+def test_duplicate_wait_over_http_returns_409(client):
+    a = _checkin(client, "a", "a:1")
+    result: dict = {}
+
+    def long_poll():
+        result["resp"] = client.post(
+            "/wait", json={"lease_id": a["lease_id"], "timeout": 5.0}
+        )
+
+    t = threading.Thread(target=long_poll)
+    t.start()
+    time.sleep(0.3)
+    assert t.is_alive()
+
+    dup = client.post("/wait", json={"lease_id": a["lease_id"], "timeout": 0.2})
+    assert dup.status_code == 409
+    assert dup.json()["error"] == "invalid_state"
+
+    # 首条请求仍然挂起，凑齐人数后正常拿到组
+    b = _checkin(client, "b", "b:1")
+    assert b["group"]["round_id"] == 1
+    t.join(timeout=5)
+    assert not t.is_alive()
+    assert result["resp"].status_code == 200
+    assert result["resp"].json()["event"] == "joined"
+
+
+def test_wait_after_expiry_then_rejoin_with_same_lease(client):
+    """到期 408 后若随后成组，同一有效租约重试即可领取。"""
+    a = _checkin(client, "a", "a:1")
+    resp = client.post("/wait", json={"lease_id": a["lease_id"], "timeout": 0.2})
+    assert resp.status_code == 408
+
+    formed = _checkin(client, "b", "b:1")
+    assert formed["group"]["round_id"] == 1
+
+    resp = client.post("/wait", json={"lease_id": a["lease_id"], "timeout": 0.2})
+    assert resp.status_code == 200
+    assert resp.json()["event"] == "joined"
+    assert resp.json()["group"]["round_id"] == 1

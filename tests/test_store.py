@@ -344,3 +344,145 @@ async def test_cancelled_wait_cleans_up_waiter(make_store):
     # 清理后可以再次发起等组请求
     with pytest.raises(WaitTimeout):
         await store.wait_for_group(a["lease_id"], None, timeout=0.05)
+
+
+# --------------------------------------------------------------------------- #
+# 等组结束只清理本次登记；超时与成组竞态
+# --------------------------------------------------------------------------- #
+@pytest.mark.asyncio
+async def test_cancelled_wait_does_not_break_later_checkin_or_renew(make_store):
+    """断连释放本次等待后，同一租约的续租、重复报到照常受理。"""
+    store = make_store(lease_ttl=30.0)
+    a = await store.checkin("a", "a:1")
+    task = asyncio.create_task(store.wait_for_group(a["lease_id"], None, timeout=5.0))
+    await asyncio.sleep(0.02)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    renewed = await store.renew(a["lease_id"])
+    assert renewed["event"] == "renewed"
+    again = await store.checkin("a", "a:1")
+    assert again["event"] == "renewed_existing"
+    assert again["lease_id"] == a["lease_id"]
+
+
+@pytest.mark.asyncio
+async def test_finishing_wait_only_removes_own_registration(make_store):
+    """旧等待收尾时不得摘除后来受理的等待登记。"""
+    store = make_store()
+    a = await store.checkin("a", "a:1")
+
+    first = asyncio.create_task(store.wait_for_group(a["lease_id"], None, timeout=5.0))
+    await asyncio.sleep(0.02)
+    old_waiter = store._waiters[a["lease_id"]]
+
+    # 模拟旧轮失效/成组已把旧登记摘走，随后同一租约受理了新的等待
+    store._waiters.pop(a["lease_id"])
+    second = asyncio.create_task(store.wait_for_group(a["lease_id"], None, timeout=5.0))
+    await asyncio.sleep(0.02)
+    new_waiter = store._waiters[a["lease_id"]]
+    assert new_waiter is not old_waiter
+
+    # 旧等待此时才收尾（断连/超时），只能清自己的登记
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    assert store._waiters.get(a["lease_id"]) is new_waiter
+    assert not second.done()
+
+    second.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await second
+
+
+@pytest.mark.asyncio
+async def test_timeout_then_group_forms_allows_retry_with_same_lease(make_store):
+    """到期仍无结果返回 408；随后成组，可用同一有效租约重试领取。"""
+    store = make_store(world_size=2)
+    a = await store.checkin("a", "a:1")
+
+    with pytest.raises(WaitTimeout):
+        await store.wait_for_group(a["lease_id"], None, timeout=0.1)
+    assert a["lease_id"] not in store._waiters
+
+    # 超时之后才凑齐：a 被纳入轮次 1，但本次等待已结束
+    await store.checkin("b", "b:1")
+    assert store.active_round is not None
+
+    # 用同一租约重试领取，即使仍带着旧轮次号也能拿到已确定的组
+    result = await store.wait_for_group(a["lease_id"], last_round_id=None, timeout=0.1)
+    assert result["event"] == "joined"
+    assert result["group"]["round_id"] == 1
+
+
+@pytest.mark.asyncio
+async def test_result_determined_before_deadline_returned_even_if_observed_late(
+    make_store, monkeypatch
+):
+    """截止前已确定的等组结果照常返回，即使调用方稍后才观察到。"""
+    import app.store as store_module
+
+    store = make_store(world_size=2)
+    a = await store.checkin("a", "a:1")
+
+    async def late_observation(waitables, timeout=None):
+        # 模拟调度延迟：本次观察直到超过截止时刻才返回，且没有观察到结果
+        await asyncio.sleep(0.3)
+        return set(), set()
+
+    monkeypatch.setattr(store_module.asyncio, "wait", late_observation)
+    task = asyncio.create_task(store.wait_for_group(a["lease_id"], None, timeout=0.1))
+    await asyncio.sleep(0.02)
+    # 在截止前成组：a 与 b 组成轮次 1
+    await store.checkin("b", "b:1")
+    result = await asyncio.wait_for(task, timeout=2.0)
+    assert result["event"] == "joined"
+    assert result["group"]["round_id"] == 1
+
+
+@pytest.mark.asyncio
+async def test_duplicate_wait_rejected_while_first_still_waiting(make_store):
+    """首条连接还在等组时，同租约的重复请求仍返回 409。"""
+    store = make_store()
+    a = await store.checkin("a", "a:1")
+    task = asyncio.create_task(store.wait_for_group(a["lease_id"], None, timeout=2.0))
+    await asyncio.sleep(0.02)
+    with pytest.raises(InvalidState):
+        await store.wait_for_group(a["lease_id"], None, timeout=0.1)
+    # 原等待不受影响，仍然挂起
+    assert a["lease_id"] in store._waiters
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+@pytest.mark.asyncio
+async def test_timeout_racing_with_formation_always_produces_result(make_store):
+    """开组与超时竞态时，等待调用必须得到明确结果（成组或 408），不得吞掉。"""
+    import random
+
+    rng = random.Random(20241128)
+    for _ in range(60):
+        store = make_store(world_size=2)
+        a = await store.checkin("a", "a:1")
+        timeout = rng.choice([0.0, 0.001, 0.002, 0.005])
+
+        async def peer(delay=rng.choice([0.0, 0.001, 0.002, 0.005])):
+            await asyncio.sleep(delay)
+            return await store.checkin("b", "b:1")
+
+        wait_task = asyncio.create_task(
+            store.wait_for_group(a["lease_id"], None, timeout=timeout)
+        )
+        _, wait_res = await asyncio.gather(peer(), wait_task, return_exceptions=True)
+        if isinstance(wait_res, BaseException):
+            assert isinstance(wait_res, WaitTimeout), repr(wait_res)
+        else:
+            assert wait_res["event"] == "joined"
+        # 本次等待结束后，同一租约不会残留登记
+        assert a["lease_id"] not in store._waiters
+        # 若随后已成组，同一有效租约重试即可领取
+        if store.active_round is not None:
+            again = await store.wait_for_group(a["lease_id"], None, timeout=0.05)
+            assert again["event"] == "joined"
